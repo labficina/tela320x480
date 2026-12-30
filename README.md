@@ -46,3 +46,9 @@ Edite o `config.json`. As mudanças valem poucos segundos depois de salvar.
 O PC desenha cada imagem com o Pillow, converte para RGB565 (2 bytes por ponto) e envia pela porta serial USB. A tela cheia leva cerca de 1,2 s para enviar, então o programa manda só os blocos de 16x16 que mudaram. Nada é gravado na tela.
 
 O clima vem do [Open-Meteo](https://open-meteo.com), sem precisar de chave.
+
+## Se a tela travar
+
+Se o PC suspender no meio do envio de uma imagem, a tela para de responder. Por isso o programa pede ao Windows para ser avisado, solta a tela antes da suspensão e reconecta alguns segundos depois que o PC volta. O que acontece com a conexão fica anotado em `telinha.log`.
+
+Se mesmo assim ela parar, tire o cabo USB, espere 5 segundos e ponha de volta. O programa reconecta sozinho.

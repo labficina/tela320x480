@@ -9,6 +9,7 @@ A temperatura vem do serviço gratuito Open-Meteo, consultado a cada 10 minutos.
 """
 import argparse
 import bisect
+import ctypes
 import datetime as dt
 import json
 import math
@@ -28,6 +29,53 @@ PASTA = Path(__file__).parent
 L, A, BLOCO = 480, 320, 16
 PADRAO = {"cidade": "", "segundos_calendario": 5, "segundos_relogio": 5,
           "segundos_logo": 8, "segundos_gif": 6, "brilho": 50, "girar_180": False}
+
+
+def registrar(*partes):
+    """Anota em telinha.log (no máximo uns 200 KB), já que o rodízio roda sem janela."""
+    linha = f"{dt.datetime.now():%d/%m %H:%M:%S} " + " ".join(map(str, partes))
+    try:
+        print(linha, flush=True)
+        arq = PASTA / "telinha.log"
+        if arq.exists() and arq.stat().st_size > 200_000:
+            arq.write_text(arq.read_text(encoding="utf-8")[-50_000:], encoding="utf-8")
+        with arq.open("a", encoding="utf-8") as f:
+            f.write(linha + "\n")
+    except (OSError, AttributeError):
+        pass
+
+
+class Suspensao:
+    """Pede ao Windows para avisar antes de suspender.
+
+    Se o PC dorme no meio de um envio, a telinha trava e só volta tirando o cabo.
+    O Windows espera a função abaixo terminar (até uns 2 s) antes de dormir.
+    """
+
+    def __init__(self):
+        self.dormindo = threading.Event()
+        self.porta_livre = threading.Event()
+        self.porta_livre.set()
+        tipo = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p)
+
+        class Parametros(ctypes.Structure):
+            _fields_ = [("funcao", tipo), ("contexto", ctypes.c_void_p)]
+
+        # guardados no objeto: o Windows continua usando esses ponteiros
+        self._params = Parametros(tipo(self.aviso), None)
+        self._registro = ctypes.c_void_p()
+        erro = ctypes.windll.powrprof.PowerRegisterSuspendResumeNotification(
+            2, ctypes.byref(self._params), ctypes.byref(self._registro))
+        if erro:
+            registrar("Sem aviso de suspensão, erro", erro)
+
+    def aviso(self, _contexto, evento, _dados):
+        if evento == 4:  # vai suspender
+            self.dormindo.set()
+            self.porta_livre.wait(1.8)
+        elif evento in (7, 18):  # voltou
+            self.dormindo.clear()
+        return 0
 
 
 def ler_config(anterior):
@@ -80,7 +128,7 @@ class Clima(threading.Thread):
                     if cidade == self.cidade:
                         self.dados = dados
                 except Exception as e:
-                    print("Clima:", e, flush=True)
+                    registrar("Clima:", e)
                     espera = 60
                     if self.dados and time.time() - self.dados["hora"] > 3600:
                         self.dados = None  # não mostra temperatura velha
@@ -160,7 +208,7 @@ class Tela:
     """Envia só os pedaços que mudaram: a tela cheia leva 1,2 s, um pedaço leva milésimos."""
 
     def __init__(self, girar, brilho):
-        self.s = serial.Serial(cal.achar_porta(), 115200, timeout=1, write_timeout=10, rtscts=True)
+        self.s = serial.Serial(cal.achar_porta(), 115200, timeout=1, write_timeout=3, rtscts=True)
         try:
             self.s.write(bytes([69] * 6))
             resposta = self.s.read(6)
@@ -201,7 +249,11 @@ class Tela:
                     while col < L // BLOCO and mudou[lin, col]:
                         col += 1
                     self._bloco(q, ini * BLOCO, lin * BLOCO, col * BLOCO, (lin + 1) * BLOCO)
-        self.s.flush()
+        limite = time.monotonic() + 3
+        while self.s.out_waiting:  # o flush() da biblioteca esperaria para sempre
+            if time.monotonic() > limite:
+                raise serial.SerialTimeoutException("a tela parou de receber")
+            time.sleep(0.005)
         self.atual = q.copy()
 
 
@@ -215,15 +267,22 @@ def rodar(limite=None):
     nomes = ("calendario", "relogio", "logo", "gif")
     gifs, vez_gif = {}, 0
     ultimo_completo = 0.0
+    energia, falhas = Suspensao(), 0
+
+    def fechar():
+        nonlocal tela
+        try:
+            if tela:
+                tela.s.close()
+        finally:
+            tela = None
+            energia.porta_livre.set()
 
     while limite is None or time.monotonic() - inicio < limite:
         nova = ler_config(conf)
         if tela and nova["girar_180"] != conf["girar_180"]:
-            tela.s.close()
-            tela = None
-        elif tela and nova["brilho"] != conf["brilho"]:
-            tela.brilho(nova["brilho"])
-        conf = nova
+            fechar()
+        brilho_mudou, conf = nova["brilho"] != conf["brilho"], nova
         clima.definir(conf["cidade"].strip())
         if nomes[cena] == "gif":
             achados = sorted((PASTA / "gifs").glob("*.gif"))
@@ -237,18 +296,32 @@ def rodar(limite=None):
                         gifs = {chave: carregar_gif(arq)}  # guarda só o último
                     gif = gifs[chave]
                 except Exception as e:
-                    print("GIF com problema:", arq.name, e, flush=True)
+                    registrar("GIF com problema:", arq.name, e)
             if not gif:
                 cena = 0
+        if energia.dormindo.is_set():
+            fechar()
+            registrar("PC suspendendo, envio parado")
+            while energia.dormindo.is_set():
+                time.sleep(0.5)
+            time.sleep(3)  # dá tempo de o USB voltar
+            registrar("PC voltou")
+            continue
         try:
+            if tela and brilho_mudou:
+                tela.brilho(conf["brilho"])
             if tela is None:
+                energia.porta_livre.clear()
                 tela = Tela(conf["girar_180"], conf["brilho"])
                 ultimo_completo = time.time()
+                registrar("Telinha conectada")
             elif time.time() - ultimo_completo > 1800:
                 tela.atual, ultimo_completo = None, time.time()  # redesenho completo de garantia
             nome, comeco, quadros, bytes_antes = nomes[cena], time.monotonic(), 0, tela.enviados
             antes = time.time()
             while (t := time.monotonic() - comeco) < conf["segundos_" + nome]:
+                if energia.dormindo.is_set():
+                    break
                 if time.time() - antes > 60:  # o PC voltou da suspensão
                     tela.atual = None
                 antes = time.time()
@@ -261,20 +334,21 @@ def rodar(limite=None):
                 else:
                     q = logo[min(int(t * fps), len(logo) - 1)]
                 tela.mostrar(q)
-                quadros += 1
+                quadros, falhas = quadros + 1, 0
                 gasto = time.monotonic() - comeco - t
                 time.sleep(max(0.005, 1 / (fps if nome in ("logo", "gif") else 10) - gasto))
             medidas.setdefault(nome, []).append(
                 (round(quadros / (time.monotonic() - comeco), 1), (tela.enviados - bytes_antes) // 1024))
             cena = (cena + 1) % len(nomes)
         except (serial.SerialException, OSError, RuntimeError) as e:
-            print("Telinha indisponível, tentando de novo em 10 s:", e, flush=True)
-            if tela:
-                tela.s.close()
-                tela = None
+            fechar()
+            falhas += 1
+            if falhas in (1, 5) or falhas % 360 == 0:
+                registrar("Telinha não responde, tentando a cada 10 s:", e)
+            if falhas == 5:
+                registrar("Se continuar assim, tire o cabo USB da telinha, espere 5 s e ponha de volta")
             time.sleep(10)
-    if tela:
-        tela.s.close()
+    fechar()
     return medidas
 
 
